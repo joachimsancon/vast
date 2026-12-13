@@ -20,6 +20,11 @@
 #   instead of after $IDLE_SEC s. Vast runs its bandwidth test up to ~13 times an hour on idle machines
 #   (~5 s each), so waiting cost several percent of mining time. Any new create/start still stops everything.
 # * If SRBMiner exits on its own, the exit code and its last log line are written to the journal.
+# * GPU health check before every round: if a card has fallen off the bus (Xid 79), nvidia-smi reports an
+#   error, the number of healthy GPUs does not match the NVIDIA cards on the PCI bus, or the index -> PCI bus
+#   mapping has changed, all miners are stopped and none are started until every card is healthy again.
+#   Reason: CUDA only sees healthy cards, so --gpu-id N would then point at a DIFFERENT physical card –
+#   possibly the renter's. Seen in production: one GPU fell off and the miner kept starting on the rented one.
 # * Locks GPU core/memory clocks only while its own miner is running (efficiency tuning).
 # * Downloads the latest SRBMiner-Multi release from GitHub and verifies its SHA256 against the
 #   digest published by GitHub (checked at most every 6 hours).
@@ -53,6 +58,20 @@ for d in /proc/driver/nvidia/gpus/*; do
     [ -n "$mi" ] && [ -n "${BUS2IDX[0000${b,,}]:-}" ] && MINOR2IDX[$mi]=${BUS2IDX[0000${b,,}]}
 done
 IDLE_SINCE=$(date +%s)
+
+# Number of NVIDIA display controllers (class 0300/0302) on the PCI bus at startup – reference for the health check
+EXPECTED=$(lspci -n -d 10de: 2>/dev/null | awk '$2 ~ /^030[02]:?$/' | wc -l)
+[ "$EXPECTED" -ge "${#GPUS[@]}" ] 2>/dev/null || EXPECTED=${#GPUS[@]}
+HEALTH_BAD=0
+gpus_healthy() {  # true only if every expected GPU answers and has the same index -> PCI bus as at startup
+    local out n i b
+    out=$(nvidia-smi --query-gpu=index,pci.bus_id --format=csv,noheader 2>&1) || return 1
+    grep -qiE 'error|unable|unknown|lost|fallen' <<<"$out" && return 1
+    n=$(grep -c . <<<"$out")
+    [ "$n" -eq "$EXPECTED" ] && [ "$n" -eq "${#GPUS[@]}" ] || return 1
+    while IFS=', ' read -r i b; do [ "${BUS2IDX[${b,,}]:-x}" = "$i" ] || return 1; done <<<"$out"
+    return 0
+}
 
 conf_val() {  # $1=LGC|LMC $2=gpu $3=default – per-GPU value (LGC_0=...) overrides the global one; re-read every time
     local v=""
@@ -111,6 +130,7 @@ start_gpu() {
     ( cd "$DIR/current" && exec runuser -u "$RUNAS" -- env CUDA_DEVICE_ORDER=PCI_BUS_ID ./SRBMiner-MULTI --algorithm pearlhash --disable-cpu --gpu-id "$g" \
         --pool "$POOL" --wallet "$w" --api-enable --api-port $((21550 + g)) --log-file "$l" >/dev/null 2>&1 </dev/null ) &
     MPID[$g]=$!
+    mark "$g" "START"
     LOG "start gpu$g (pid ${MPID[$g]}, $(basename "$(readlink -f "$DIR/current")"), worker $w)"
 }
 
@@ -203,6 +223,21 @@ EVPID=$!
 
 while true; do
     now=$(date +%s)
+    if ! gpus_healthy; then
+        if [ "$HEALTH_BAD" = 0 ]; then
+            pkill -KILL -x SRBMiner-MULTI 2>/dev/null
+            for g in "${GPUS[@]}"; do
+                [ -n "${MPID[$g]}" ] && mark "$g" "MINER STOPPED: GPU fault"
+                MPID[$g]=""; reset_clocks "$g"
+            done
+            LOG "GPU FAULT: $(nvidia-smi --query-gpu=index,pci.bus_id --format=csv,noheader 2>&1 | tr '\n' ' ' | cut -c1-200) (expected $EXPECTED) – no mining until all cards are healthy"
+            HEALTH_BAD=1
+        fi
+        pkill -KILL -x SRBMiner-MULTI 2>/dev/null
+        kill -0 "$EVPID" 2>/dev/null || { LOG "docker events died"; stop_all "events died"; exit 1; }
+        sleep 10; continue
+    fi
+    if [ "$HEALTH_BAD" = 1 ]; then LOG "all GPUs healthy again"; HEALTH_BAD=0; IDLE_SINCE=$now; fi
     mapfile -t BUSY < <(busy_gpus | sort -u)
     if [ "$MODE" = all ] && [ -n "${BUSY[*]}" ]; then BUSY=("${GPUS[@]}"); fi
     for g in "${GPUS[@]}"; do

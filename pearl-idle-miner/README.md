@@ -11,6 +11,7 @@ Mine **Pearl (PRL)** with [SRBMiner-Multi](https://github.com/doktor83/SRBMiner-
 - Multi-GPU aware (one SRBMiner per GPU); default `MODE=all` only mines when *all* GPUs are idle
 - Always runs the **latest SRBMiner** release from GitHub, verified against GitHub's SHA256 digest
 - Runs the miner as an unprivileged user; logs per GPU in `/var/log/srbminer-gpuN.log`
+- Stops all mining if a GPU falls off the bus or the GPU numbering changes (so it can never start on a renter's card)
 
 ## Why not Vast's built-in "default job" (idle job)?
 It works, but while a default job runs, **the machine disappeared from the "available" search in the
@@ -26,7 +27,7 @@ sudo ./install.sh
 sudo nano /etc/pearl-idle-miner.conf      # set WALLET (and clocks)
 sudo systemctl enable --now pearl-idle-miner
 ```
-Requirements: Linux host with NVIDIA driver (`nvidia-smi`), Docker, `curl`, `sha256sum`, systemd.
+Requirements: Linux host with NVIDIA driver (`nvidia-smi`), Docker, `curl`, `sha256sum`, systemd, `lspci` (pciutils, for the GPU health check).
 For `MODE=pergpu`: cgroup v2 and `bpftool` (Ubuntu: `linux-tools-common` + `linux-tools-$(uname -r)`) – without them the script falls
 back to the env index, which can be wrong.
 Tested on Ubuntu 22.04/24.04 Vast hosts.
@@ -101,6 +102,11 @@ A GPU counts as **busy** if any of these is true:
 5. More than `VRAM_BUSY_MIB` (default 100) MiB of its memory is in use while our miner is not running on it.
 
 Extra safety:
+- **GPU health check** before every round: if a card has fallen off the bus (Xid 79), `nvidia-smi` fails,
+  the number of healthy GPUs differs from the NVIDIA cards on the PCI bus, or the index -> PCI bus mapping
+  has changed since start, all miners are stopped and nothing starts until every card is back. CUDA only
+  sees healthy cards, so `--gpu-id N` would otherwise point at a different physical GPU – possibly the
+  renter's. This happened on one of our hosts before the check existed.
 - **Any** `docker create/start` still kills **all** miners and resets **all** clocks immediately,
   also in `MODE=pergpu`. Idle GPUs are only restarted after `IDLE_SEC` seconds without new events –
   except right after one of Vast's own test containers (`vastai/test*`) is destroyed: then they restart
